@@ -4,14 +4,21 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { hasPlatformCredentials, submitGeneration } from "@/generation/actions";
 import { MissingCredentialsError } from "@/generation/credentials";
-import { MODELS, getModel } from "@/generation/catalog";
-import type { Surface } from "@/generation/catalog";
+import { MODELS, getModel, setCatalog } from "@/generation/catalog";
+import type { ModelEntry, Surface } from "@/generation/catalog";
 import { assemblePlane } from "@/generation/plane";
 import type { GenerationStatus } from "@/generation/platform";
-import { POLL_DEADLINE_MS, stopWatching, watchRequest } from "@/generation/poll";
+import {
+  OPENROUTER_DEADLINE_MS,
+  POLL_DEADLINE_MS,
+  stopWatching,
+  watchRequest,
+} from "@/generation/poll";
+import type { Provider } from "@/generation/provider";
 import { useActive } from "@/generation/stores/active";
 import { useImagePrompt, useVideoPrompt } from "@/generation/stores/prompt";
 import { useSettings } from "@/generation/stores/settings";
+import { setUploadProvider } from "@/generation/upload";
 
 import { GRAIN_URI, artFor } from "./artwork";
 import { Composer } from "./composer";
@@ -121,7 +128,10 @@ function terminalRows(requestId: string, draft: RunDraft, status: GenerationStat
       modelLabel: draft.modelLabel,
       prompt: draft.prompt,
       ratio: draft.ratio,
-      meta: draft.meta,
+      meta:
+        status.cost === undefined
+          ? draft.meta
+          : [draft.meta, `$${status.cost.toFixed(3)}`].filter(Boolean).join(" · "),
       badge: draft.badge,
       kind: draft.surface,
       urls: url ? [url] : [],
@@ -157,11 +167,35 @@ function describeError(caught: unknown): string {
   return `Generation failed — ${message}. Try again; if it repeats, check the key in the sidebar.`;
 }
 
-export function OpenHiggsfieldApp({ fontClassName = "" }: { fontClassName?: string }) {
+export function OpenHiggsfieldApp({
+  fontClassName = "",
+  provider = "platform",
+  models,
+}: {
+  fontClassName?: string;
+  provider?: Provider;
+  /** Set when the provider publishes its own list; the built-in one otherwise. */
+  models?: ModelEntry[];
+}) {
+  if (models) setCatalog(models);
+  setUploadProvider(provider);
+  const deadline = provider === "openrouter" ? OPENROUTER_DEADLINE_MS : POLL_DEADLINE_MS;
   const surface = useActive((state) => state.surface);
   const modelId = useActive((state) => state.model);
   const setModel = useActive((state) => state.setModel);
-  const model = getModel(modelId);
+  /* A saved model the catalog no longer lists falls back to one it does. */
+  const model =
+    MODELS.find((entry) => entry.id === modelId) ??
+    MODELS.find((entry) => entry.surface === surface) ??
+    MODELS[0]!;
+  useEffect(() => {
+    /* Read the store itself: the hydration render still sees the default model,
+       and writing its fallback back would overwrite the saved one. */
+    const saved = useActive.getState();
+    if (MODELS.some((entry) => entry.id === saved.model)) return;
+    const next = MODELS.find((entry) => entry.surface === saved.surface) ?? MODELS[0]!;
+    setModel(next.id);
+  }, [modelId, setModel]);
   const setSettings = useSettings((state) => state.set);
 
   const [history, setHistory] = useState<RunRecord[]>([]);
@@ -254,7 +288,7 @@ export function OpenHiggsfieldApp({ fontClassName = "" }: { fontClassName?: stri
     async (requestId: string, draft: RunDraft, expected: number) => {
       try {
         const status = await watchRequest(requestId, {
-          deadline: draft.createdAt + POLL_DEADLINE_MS,
+          deadline: draft.createdAt + deadline,
         });
         if (!alive.current) return;
         const records = terminalRows(requestId, draft, status);
@@ -283,7 +317,7 @@ export function OpenHiggsfieldApp({ fontClassName = "" }: { fontClassName?: stri
         setError((prev) => prev ?? message);
       }
     },
-    [markFresh],
+    [markFresh, deadline],
   );
 
   /* After the log hydrates, pick up any request that was still on the platform
@@ -380,6 +414,7 @@ export function OpenHiggsfieldApp({ fontClassName = "" }: { fontClassName?: stri
     const runOne = async (slot: { skeletons: string[] }) => {
       try {
         const queued = await submitGeneration(plane);
+        if ("error" in queued) throw new Error(queued.error);
         setHistory((prev) => {
           const next = [...runningRows(queued.requestId, slot.skeletons.length, draft), ...prev];
           void saveHistory(next);
@@ -700,6 +735,7 @@ export function OpenHiggsfieldApp({ fontClassName = "" }: { fontClassName?: stri
         {keysOpen && (
           <KeyModal
             configured={keyConfigured}
+            provider={provider}
             onClose={() => setKeysOpen(false)}
             onSaved={() => {
               setKeyConfigured(true);
